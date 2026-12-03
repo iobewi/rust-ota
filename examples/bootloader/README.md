@@ -6,6 +6,13 @@ is authoritative. Every APP entry is included in the catalog regardless of subty
 DATA entries stay outside it. Use the same `partitions.bin` to compile and flash the
 bootloader. Boot stops on a mismatch, including changes to flags or the table MD5 record.
 
+The CSV may explicitly include the ESP-IDF `bootloader,primary` and
+`partition_table,primary` rows. The primary bootloader occupies the region
+starting at `0x0`; the primary table occupies its configured 4 KiB sector.
+The bootloader compares these rows as part of the compiled table. Keep the
+primary rows implicit for applications using the pinned legacy ConfigSpace
+reader, which reserves those addresses independently.
+
 ## Persistent selection
 
 Every CSV needs a DATA partition named `bootdata` (at least one 4 KiB sector). Give

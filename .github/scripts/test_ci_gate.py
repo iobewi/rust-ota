@@ -32,6 +32,8 @@ expected = {
     "s3-multi": ("esp32s3", "multi", "0x8000", "--markers --nominal alpha"),
     "s3-verified": ("esp32s3", "multi", "0x10000", "--verified --test-pin --nominal alpha"),
     "c3-single": ("esp32c3", "single", "0x8000", ""),
+    "s3-mcu-checks": ("esp32s3", "", "0x8000", ""),
+    "c3-mcu-checks": ("esp32c3", "", "0x8000", ""),
 }
 assert set(config["options"]) == set(expected)
 assert config["default"] in expected
@@ -48,5 +50,9 @@ for name, values in expected.items():
 invalid = subprocess.run(["bash", "-c", selector], env=dict(os.environ, CONFIGURATION="unknown"),
                          capture_output=True)
 assert invalid.returncode != 0
+suite = next(step for step in steps if step.get("name") == "Run the MCU validation suite")
+assert "ci_mcu.py" in suite["run"]
+assert suite["if"] == "steps.config.outputs.layout == ''"
+assert steps[-1]["if"] == "steps.config.outputs.layout != ''"
 assert steps[-1]["with"]["name"] == "boot-${{ github.sha }}-${{ inputs.configuration }}"
 print("Automatic gate and independent manual build configurations passed")

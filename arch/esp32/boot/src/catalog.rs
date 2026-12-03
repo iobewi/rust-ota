@@ -16,10 +16,14 @@ pub enum SelectionError {
 }
 
 /// Validate the resolved artifact before it is embedded by the build script.
-pub fn validate_layout(table: &[u8], flash: u32, first: u32) -> Result<u32, &'static str> {
+pub fn validate_layout(table: &[u8], flash: u32, table_offset: u32) -> Result<u32, &'static str> {
     use iobewi_esp_partitions::raw;
     use iobewi_firmware_layout::{Region, validate_regions};
 
+    const SECTOR: u32 = 0x1000;
+    let first = table_offset
+        .checked_add(SECTOR)
+        .ok_or("partition table offset overflow")?;
     let entries = || raw::entries(table).map_err(|_| "invalid ESP-IDF entries");
     let mut regions = [Region { offset: 0, size: 0 }; raw::MAX_LEN / 32];
     let mut count = 0;
@@ -33,8 +37,23 @@ pub fn validate_layout(table: &[u8], flash: u32, first: u32) -> Result<u32, &'st
         {
             return Err("empty or duplicate partition name");
         }
-        if entry.offset < first {
-            return Err("partition starts before the first usable sector");
+        match (entry.kind, entry.subtype) {
+            (0x02, 0) => {
+                if entry.offset != 0 || entry.size != table_offset {
+                    return Err(
+                        "primary bootloader must occupy the region before the partition table",
+                    );
+                }
+            }
+            (0x03, 0) => {
+                if entry.offset != table_offset || entry.size != SECTOR {
+                    return Err("primary partition table must occupy its configured sector");
+                }
+            }
+            _ if entry.offset < first => {
+                return Err("partition starts before the first usable sector");
+            }
+            _ => {}
         }
         regions[index] = Region {
             offset: entry.offset,
@@ -54,7 +73,7 @@ pub fn validate_layout(table: &[u8], flash: u32, first: u32) -> Result<u32, &'st
             has_app = true;
         }
     }
-    validate_regions(&regions[..count], flash, 0x1000).map_err(|_| "invalid partition region")?;
+    validate_regions(&regions[..count], flash, SECTOR).map_err(|_| "invalid partition region")?;
     if !has_app {
         return Err("at least one APP partition is required");
     }
@@ -223,7 +242,7 @@ mod tests {
         let app = entry(b"alpha", 0, 0x10000);
         let data = entry(b"bootdata", 1, 0x9000);
         let check =
-            |entries: &[[u8; 32]]| validate_layout(entries.as_flattened(), 0x400000, 0x9000);
+            |entries: &[[u8; 32]]| validate_layout(entries.as_flattened(), 0x400000, 0x8000);
         assert_eq!(check(&[data, app]), Ok(0x9000));
         assert!(check(&[app, data, entry(b"alpha", 1, 0x20000)]).is_err());
         assert!(check(&[app, data, entry(b"config", 1, 0xa000)]).is_err());
@@ -232,6 +251,58 @@ mod tests {
         assert!(check(&[entry(b"alpha", 0, 0x400000), data]).is_err());
         assert!(check(&[app]).is_err());
         assert!(check(&[data]).is_err());
+    }
+
+    #[test]
+    fn primary_entries_must_match_the_reserved_regions() {
+        fn entry(name: &[u8], kind: u8, subtype: u8, offset: u32, size: u32) -> [u8; 32] {
+            let mut entry = [0; 32];
+            entry[..4].copy_from_slice(&[0xaa, 0x50, kind, subtype]);
+            entry[4..8].copy_from_slice(&offset.to_le_bytes());
+            entry[8..12].copy_from_slice(&size.to_le_bytes());
+            entry[12..12 + name.len()].copy_from_slice(name);
+            entry
+        }
+
+        for offset in [0x8000, 0x10000] {
+            let boot = entry(b"loader", 2, 0, 0, offset);
+            let table = entry(b"table", 3, 0, offset, 0x1000);
+            let data = entry(b"bootdata", 1, 0x42, offset + 0x1000, 0x1000);
+            let app = entry(b"factory", 0, 0, 0x20000, 0x40000);
+            let check =
+                |entries: &[[u8; 32]]| validate_layout(entries.as_flattened(), 0x400000, offset);
+            assert_eq!(check(&[boot, table, data, app]), Ok(offset + 0x1000));
+            assert!(
+                check(&[
+                    entry(b"loader", 2, 0, 0x1000, offset - 0x1000),
+                    table,
+                    data,
+                    app
+                ])
+                .is_err()
+            );
+            assert!(check(&[boot, entry(b"table", 3, 0, offset, 0x2000), data, app]).is_err());
+            assert!(
+                check(&[
+                    boot,
+                    table,
+                    data,
+                    app,
+                    entry(b"other", 3, 0, 0x100000, 0x1000)
+                ])
+                .is_err()
+            );
+            assert!(
+                check(&[
+                    boot,
+                    table,
+                    data,
+                    app,
+                    entry(b"spare", 2, 1, 0x1000, offset)
+                ])
+                .is_err()
+            );
+        }
     }
 
     #[test]

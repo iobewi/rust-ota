@@ -35,6 +35,17 @@ class BootPackageTests(unittest.TestCase):
                 if count > 1:
                     self.assertEqual(apps["beta"], 0x80000)
 
+    def test_standard_primary_entries(self):
+        rows = self.resolve(
+            "bootloader,bootloader,primary,N/A,N/A,\n"
+            "partition_table,partition_table,primary,N/A,N/A,\n"
+            "bootdata,data,0x42,,4K,\nmain,app,factory,,256K,\n"
+        )
+        self.assertEqual(rows["bootloader"], ("bootloader", 0, 0x8000))
+        self.assertEqual(rows["partition_table"], ("partition_table", 0x8000, 0x1000))
+        self.assertEqual(rows["bootdata"][1], 0x9000)
+        self.assertEqual(len([row for row in rows.values() if row[0] == "app"]), 1)
+
     def test_refused_geometries(self):
         for row in ("other,app,factory,0x30001,64K,", "other,app,factory,0x20000,64K,",
                     "other,app,factory,0x400000,64K,", "main,app,test,0x30000,64K,"):

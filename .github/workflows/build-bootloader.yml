@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       configuration:
-        description: Bootloader qualification configuration
+        description: Bootloader package or MCU validation suite
         type: choice
         required: true
         default: s3-multi
@@ -13,6 +13,8 @@ on:
           - s3-multi
           - s3-verified
           - c3-single
+          - s3-mcu-checks
+          - c3-mcu-checks
 
 permissions:
   contents: read
@@ -38,6 +40,8 @@ jobs:
             s3-multi) chip=esp32s3; layout=multi; offset=0x8000; args="--markers --nominal alpha" ;;
             s3-verified) chip=esp32s3; layout=multi; offset=0x10000; args="--verified --test-pin --nominal alpha" ;;
             c3-single) chip=esp32c3; layout=single; offset=0x8000; args="" ;;
+            s3-mcu-checks) chip=esp32s3; layout=""; offset=0x8000; args="" ;;
+            c3-mcu-checks) chip=esp32c3; layout=""; offset=0x8000; args="" ;;
             *) echo "Unsupported configuration" >&2; exit 1 ;;
           esac
           printf 'chip=%s\nlayout=%s\noffset=%s\nargs=%s\n' "$chip" "$layout" "$offset" "$args" >> "$GITHUB_OUTPUT"
@@ -46,6 +50,10 @@ jobs:
         with:
           targets: riscv32imc-unknown-none-elf
           components: rust-src
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.configuration == 'c3-mcu-checks'
+        with:
+          targets: riscv32imc-unknown-none-elf
       - uses: esp-rs/xtensa-toolchain@v1.7.0
         if: steps.config.outputs.chip == 'esp32s3'
         with:
@@ -60,8 +68,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: bootloader-${{ inputs.configuration }}
+      - name: Run the MCU validation suite
+        if: steps.config.outputs.layout == ''
+        env:
+          CHIP: ${{ steps.config.outputs.chip }}
+        run: python3 .github/scripts/ci_mcu.py --chip "$CHIP"
       - run: python3 -m pip install esptool==5.5.0
+        if: steps.config.outputs.layout != ''
       - name: Link, check and package the candidate
+        if: steps.config.outputs.layout != ''
         shell: bash
         env:
           CHIP: ${{ steps.config.outputs.chip }}
@@ -75,6 +90,7 @@ jobs:
             --csv "examples/bootloader/partitions/$LAYOUT.csv" \
             --output target/boot-package "${args[@]}"
       - uses: actions/upload-artifact@v4
+        if: steps.config.outputs.layout != ''
         with:
           name: boot-${{ github.sha }}-${{ inputs.configuration }}
           path: target/boot-package/

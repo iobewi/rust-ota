@@ -14,13 +14,17 @@ branch to qualify and one configuration per run:
 | `s3-multi` | ESP32-S3 with five APPs and marker applications |
 | `s3-verified` | Verified ESP32-S3 bootloader with the wide table and a test pin |
 | `c3-single` | ESP32-C3 reference bootloader with one APP |
+| `s3-mcu-checks` | ESP32-S3 MCU validation suite |
+| `c3-mcu-checks` | ESP32-C3 MCU validation suite, including verified boot |
 
-Each run checks the image and ELF budgets, and publishes a package labeled with
-the configuration and commit SHA. Use packages from the candidate SHA for
-qualification.
+The four package choices check image and ELF budgets and publish a package
+labeled with the configuration and commit SHA. Use packages from the candidate
+SHA for qualification. The two MCU suite choices run build checks, the console
+matrix, and verified-boot backends without publishing a package.
 
 See the [bootloader documentation](../examples/bootloader/README.md) for the
-fabrication command and operator-controlled hardware qualification. The existing
-`ci_mcu.py --list` still inventories the earlier comprehensive MCU validation
-commands. The bootloader build tools now require the resolved table and flash
-capacity environment described in the bootloader documentation.
+fabrication command and operator-controlled hardware qualification. The same MCU suite
+runs locally with `python3 .github/scripts/ci_mcu.py --chip esp32s3` or
+`--chip esp32c3`. It generates its own reference partition table for each
+geometry and passes the result to the bootloader builds. Use `--list` to print
+its command inventory.

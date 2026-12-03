@@ -15,6 +15,7 @@ from compile_mcu import CHIPS, check_boot_image
 from verified_boot import PIN
 
 ROOT = Path(__file__).resolve().parents[2]
+PRIMARY_BOOTLOADER_OFFSET = 0
 GEN_URL = "https://raw.githubusercontent.com/espressif/esp-idf/v6.0/components/partition_table/gen_esp32part.py"
 GEN_SHA256 = "02f6c1c5f012393d47987ee64bc50ba319a2eda48cbcec754d8cfaf780cce529"
 
@@ -40,7 +41,8 @@ def generator():
 
 
 def resolve(tool, source, table, resolved, offset, flash_size):
-    command = (sys.executable, tool, "--offset", hex(offset), "--flash-size", flash_size)
+    command = (sys.executable, tool, "--offset", hex(offset), "--flash-size", flash_size,
+               "--primary-bootloader-offset", hex(PRIMARY_BOOTLOADER_OFFSET))
     run(*command, source, table)
     run(*command, table, resolved)
     with resolved.open() as stream:
@@ -49,6 +51,13 @@ def resolve(tool, source, table, resolved, offset, flash_size):
             name: (kind, int(at, 0), esp_size(size))
             for name, kind, _, at, size, *_ in ([field.strip() for field in row] for row in rows if row)
         }
+
+
+def catalog_env(table, flash_size):
+    return {
+        "IOBEWI_BOOT_PARTITION_TABLE": str(table.resolve()),
+        "IOBEWI_BOOT_FLASH_BYTES": str(int(flash_size[:-2]) * 1024 * 1024),
+    }
 
 
 def esp_size(text):
@@ -95,8 +104,7 @@ def package(args):
     parts = resolve(args.partition_tool.resolve() if args.partition_tool else generator(), source, table,
                     output / "partitions-resolved.csv", offset, flash_size)
     shutil.copyfile(source, output / "partitions.csv")
-    env = dict(os.environ, IOBEWI_BOOT_PARTITION_TABLE=str(table),
-               IOBEWI_BOOT_FLASH_BYTES=str(int(flash_size[:-2]) * 1024 * 1024))
+    env = dict(os.environ, **catalog_env(table, flash_size))
     if args.nominal:
         env["IOBEWI_BOOT_NOMINAL_APP"] = args.nominal
     else:
@@ -116,7 +124,7 @@ def package(args):
     if table.read_bytes().rstrip(b"\xff") not in (output / "bootloader.bin").read_bytes():
         raise ValueError("packaged partition table is not embedded in the linked bootloader")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-    rows = [(0, "bootloader.bin"), (offset, "partitions.bin")]
+    rows = [(PRIMARY_BOOTLOADER_OFFSET, "bootloader.bin"), (offset, "partitions.bin")]
     if args.markers:
         _, bootdata, bootdata_size = parts["bootdata"]
         (output / "bootdata-blank.bin").write_bytes(b"\xff" * bootdata_size)
