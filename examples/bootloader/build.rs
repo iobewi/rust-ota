@@ -15,10 +15,84 @@ fn main() {
 
     let search = format!("{dir}/../../arch/esp32/boot/linker");
     println!("cargo:rustc-link-search={search}");
-    println!("cargo:rustc-link-arg=-T{linker}");
+    println!("cargo:rustc-link-arg-bin=iobewi-esp-bootloader=-T{linker}");
+    println!("cargo:rustc-link-arg-examples=-Tlinkall.x");
     println!("cargo:rerun-if-changed={search}/{linker}");
 
+    partition_catalog();
     verified_boot_config();
+}
+
+/// Consume exactly the generated ESP-IDF artifact that will be shipped with this binary.
+fn partition_catalog() {
+    use iobewi_esp_partitions::{geometry, raw};
+    use std::fmt::Write;
+
+    const TABLE: &str = "IOBEWI_BOOT_PARTITION_TABLE";
+    const FLASH: &str = "IOBEWI_BOOT_FLASH_BYTES";
+    const NOMINAL: &str = "IOBEWI_BOOT_NOMINAL_APP";
+    for key in [TABLE, FLASH, NOMINAL, "IOBEWI_BOOT_MARKER"] {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    let input = PathBuf::from(
+        env::var_os(TABLE).expect("set IOBEWI_BOOT_PARTITION_TABLE to the resolved partitions.bin"),
+    );
+    assert!(input.is_absolute(), "{TABLE} must be an absolute path");
+    println!("cargo:rerun-if-changed={}", input.display());
+    let table = fs::read(input).expect("could not read resolved partitions.bin");
+    assert_eq!(table.len(), raw::MAX_LEN, "invalid partition table length");
+    let end = table
+        .chunks_exact(32)
+        .take_while(|entry| entry.starts_with(&[0xaa, 0x50]))
+        .count()
+        * 32;
+    assert!(
+        end < table.len() && table[end..].starts_with(&[0xeb, 0xeb]),
+        "missing ESP-IDF partition table MD5 record"
+    );
+    let end = end + 32;
+    assert!(
+        table[end..].iter().all(|&b| b == 0xff),
+        "unexpected bytes after partition table MD5 record"
+    );
+    let flash: u32 = env::var(FLASH)
+        .expect("set IOBEWI_BOOT_FLASH_BYTES to the flash capacity in decimal bytes")
+        .parse()
+        .expect("invalid flash capacity");
+    assert!(
+        (1 << 20..=128 << 20).contains(&flash) && flash.is_power_of_two(),
+        "invalid ESP32 flash capacity"
+    );
+    let bootdata =
+        iobewi_esp_boot::catalog::validate_layout(&table, flash, geometry::FIRST_PARTITION_MIN)
+            .expect("invalid resolved partition layout");
+    let apps: Vec<_> = raw::entries(&table)
+        .unwrap()
+        .filter(|entry| entry.kind == 0)
+        .collect();
+    let nominal = match env::var(NOMINAL) {
+        Ok(name) => apps
+            .iter()
+            .position(|app| app.label == name)
+            .expect("configured nominal APP not found"),
+        Err(env::VarError::NotPresent) if apps.len() == 1 => 0,
+        Err(_) => panic!("set {NOMINAL} to an APP label when there is more than one APP"),
+    };
+    let mut code = format!(
+        "pub const FLASH_BYTES: u32 = {flash};\npub const BOOTDATA_OFFSET: u32 = {bootdata};\npub const NOMINAL: usize = {nominal};\npub const TABLE: &[u8] = include_bytes!(\"catalog-table.bin\");\npub static APPS: &[App] = &[\n"
+    );
+    for app in apps {
+        writeln!(
+            code,
+            "    App {{ name: {:?}, partition: Partition {{ offset: {}, size: {} }} }},",
+            app.label, app.offset, app.size
+        )
+        .unwrap();
+    }
+    code.push_str("];\n");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    fs::write(out.join("catalog-table.bin"), &table[..end]).unwrap();
+    fs::write(out.join("catalog.rs"), code).unwrap();
 }
 
 /// What a verified bootloader trusts is fixed when it is built: the SHA-256 of each pinned key

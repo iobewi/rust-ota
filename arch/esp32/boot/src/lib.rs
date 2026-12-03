@@ -2,6 +2,7 @@
 //! ESP second-stage ROM bindings and chip image-validation memory maps.
 #[cfg(all(feature = "esp32c3", feature = "esp32s3"))]
 compile_error!("select exactly one ESP boot target feature");
+pub mod catalog;
 #[cfg(any(feature = "esp32c3", feature = "esp32s3"))]
 pub mod hw;
 pub mod layout;

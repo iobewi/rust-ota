@@ -32,7 +32,7 @@ CRATES = [
     ("iobewi-workload-pack", ""),
 ]
 TOOL_TESTS = ["test_esp_console.py", "test_compile_mcu.py", "test_esp_geometry.py", "test_ci_gate.py", "test_elf_size.py",
-              "test_ci_inventory.py", "check_retired_terms.py", "check_picoserve_patch.py"]
+              "test_ci_inventory.py", "test_boot_package.py", "check_retired_terms.py", "check_picoserve_patch.py"]
 OFFSET = "ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET"
 
 

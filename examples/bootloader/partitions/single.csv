@@ -1,0 +1,4 @@
+# Name, Type, SubType, Offset, Size, Flags
+bootdata, data, 0x42, , 4K,
+config, data, 0x40, , 128K,
+main, app, factory, , 256K,

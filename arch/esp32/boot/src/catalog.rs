@@ -1,0 +1,203 @@
+//! Compiled APP destinations and the persistent bootdata selector.
+
+use iobewi_firmware_layout::domain_a::Partition;
+
+pub const BOOTDATA_LEN: usize = 24;
+
+pub struct App {
+    pub name: &'static str,
+    pub partition: Partition,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SelectionError {
+    InvalidRecord,
+    UnknownApp,
+}
+
+/// Validate the resolved artifact before it is embedded by the build script.
+pub fn validate_layout(table: &[u8], flash: u32, first: u32) -> Result<u32, &'static str> {
+    use iobewi_esp_partitions::raw;
+    use iobewi_firmware_layout::{Region, validate_regions};
+
+    let entries = || raw::entries(table).map_err(|_| "invalid ESP-IDF entries");
+    let mut regions = [Region { offset: 0, size: 0 }; raw::MAX_LEN / 32];
+    let mut count = 0;
+    let mut bootdata = None;
+    let mut has_app = false;
+    for (index, entry) in entries()?.enumerate() {
+        if entry.label.is_empty()
+            || entries()?
+                .take(index)
+                .any(|other| other.label == entry.label)
+        {
+            return Err("empty or duplicate partition name");
+        }
+        if entry.offset < first {
+            return Err("partition starts before the first usable sector");
+        }
+        regions[index] = Region {
+            offset: entry.offset,
+            size: entry.size as usize,
+        };
+        count += 1;
+        if entry.label == "bootdata" {
+            if entry.kind != 1 || entry.size < 0x1000 {
+                return Err("bootdata must be a DATA partition of at least one sector");
+            }
+            bootdata = Some(entry.offset);
+        }
+        if entry.kind == 0 {
+            if !entry.offset.is_multiple_of(0x10000) || entry.size <= 0x1000 {
+                return Err("APP alignment or size invalid (including its reserved proof sector)");
+            }
+            has_app = true;
+        }
+    }
+    validate_regions(&regions[..count], flash, 0x1000).map_err(|_| "invalid partition region")?;
+    if !has_app {
+        return Err("at least one APP partition is required");
+    }
+    bootdata.ok_or("missing required DATA partition bootdata")
+}
+
+/// The first 24 bytes of bootdata are either erased or contain the versioned
+/// marker, an ESP32 partition label padded with zeros, and a little-endian CRC.
+/// The bootloader reads this record without modifying flash.
+pub fn select<'a>(
+    apps: &'a [App],
+    nominal: usize,
+    record: &[u8; BOOTDATA_LEN],
+) -> Result<&'a App, SelectionError> {
+    if *record == [0xff; BOOTDATA_LEN] {
+        return Ok(&apps[nominal]);
+    }
+    let (body, stored_crc) = record.split_at(20);
+    if &body[..4] != b"IBD1" || iobewi_firmware_boot::crc32_le(0, body).to_le_bytes() != stored_crc
+    {
+        return Err(SelectionError::InvalidRecord);
+    }
+    let label = &body[4..];
+    let len = label.iter().position(|&b| b == 0).unwrap_or(label.len());
+    if len == 0 || label[len..].iter().any(|&b| b != 0) {
+        return Err(SelectionError::InvalidRecord);
+    }
+    apps.iter()
+        .find(|app| app.name.as_bytes() == &label[..len])
+        .ok_or(SelectionError::UnknownApp)
+}
+
+/// Match the entire useful area of the physical table, including flags, MD5
+/// and erased padding. The generated copy omits the erased suffix to save RAM.
+pub fn matches_table(flash: &[u8], expected: &[u8]) -> bool {
+    flash.len() == iobewi_esp_partitions::raw::MAX_LEN
+        && flash
+            .strip_prefix(expected)
+            .is_some_and(|tail| tail.iter().all(|&b| b == 0xff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const fn app(name: &'static str) -> App {
+        App {
+            name,
+            partition: Partition {
+                offset: 0x20000,
+                size: 0x10000,
+            },
+        }
+    }
+
+    const APPS: [App; 5] = [
+        app("factory"),
+        app("ota_3"),
+        app("radio"),
+        app("0123456789abcdef"),
+        app("test"),
+    ];
+
+    fn record(name: &[u8]) -> [u8; BOOTDATA_LEN] {
+        let mut bytes = [0; BOOTDATA_LEN];
+        bytes[..4].copy_from_slice(b"IBD1");
+        bytes[4..4 + name.len()].copy_from_slice(name);
+        let crc = iobewi_firmware_boot::crc32_le(0, &bytes[..20]);
+        bytes[20..].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn name_does_not_depend_on_order_or_number_of_apps() {
+        for count in [1, 2, 3, 5] {
+            let apps = &APPS[..count];
+            assert_eq!(
+                select(apps, count - 1, &[0xff; BOOTDATA_LEN]).unwrap().name,
+                apps[count - 1].name
+            );
+            for app in apps {
+                let request = record(app.name.as_bytes());
+                assert_eq!(select(apps, count - 1, &request).unwrap().name, app.name);
+            }
+        }
+        assert_eq!(
+            select(&APPS[1..], 0, &record(b"radio")).unwrap().name,
+            "radio"
+        );
+    }
+
+    #[test]
+    fn unknown_and_damaged_records_are_refused() {
+        assert!(matches!(
+            select(&APPS, 0, &record(b"config")),
+            Err(SelectionError::UnknownApp)
+        ));
+        assert!(matches!(
+            select(&APPS, 0, &record(b"ota\0x")),
+            Err(SelectionError::InvalidRecord)
+        ));
+        let mut damaged = record(b"factory");
+        damaged[4] ^= 1;
+        assert!(matches!(
+            select(&APPS, 0, &damaged),
+            Err(SelectionError::InvalidRecord)
+        ));
+    }
+
+    #[test]
+    fn requires_distinct_apps_and_a_valid_bootdata_region() {
+        fn entry(name: &[u8], kind: u8, offset: u32) -> [u8; 32] {
+            let mut entry = [0; 32];
+            entry[..4].copy_from_slice(&[0xaa, 0x50, kind, 0x77]);
+            entry[4..8].copy_from_slice(&offset.to_le_bytes());
+            entry[8..12].copy_from_slice(&0x2000u32.to_le_bytes());
+            entry[12..12 + name.len()].copy_from_slice(name);
+            entry
+        }
+        let app = entry(b"alpha", 0, 0x10000);
+        let data = entry(b"bootdata", 1, 0x9000);
+        let check =
+            |entries: &[[u8; 32]]| validate_layout(entries.as_flattened(), 0x400000, 0x9000);
+        assert_eq!(check(&[data, app]), Ok(0x9000));
+        assert!(check(&[app, data, entry(b"alpha", 1, 0x20000)]).is_err());
+        assert!(check(&[app, data, entry(b"config", 1, 0xa000)]).is_err());
+        assert!(check(&[app, entry(b"bootdata", 0, 0x20000)]).is_err());
+        assert!(check(&[entry(b"alpha", 0, 0x11000), data]).is_err());
+        assert!(check(&[entry(b"alpha", 0, 0x400000), data]).is_err());
+        assert!(check(&[app]).is_err());
+        assert!(check(&[data]).is_err());
+    }
+
+    #[test]
+    fn physical_table_must_match_entries_and_erased_suffix() {
+        let mut flash = [0xff; 0xc00];
+        let expected = [0xaa, 0x50, 0, 0x10];
+        flash[..expected.len()].copy_from_slice(&expected);
+        assert!(matches_table(&flash, &expected));
+        flash[0xbff] = 0;
+        assert!(!matches_table(&flash, &expected));
+        flash[0xbff] = 0xff;
+        flash[3] = 0x11;
+        assert!(!matches_table(&flash, &expected));
+    }
+}

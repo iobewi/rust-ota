@@ -39,6 +39,27 @@ pub enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Interrupted;
 
+/// Admit one structurally valid image with the same proof checks as the A/B planner.
+pub fn admit<P: BootPolicy, R: SlotRead>(
+    policy: &P,
+    reader: &mut R,
+    partition: Partition,
+    canonical_size: u32,
+) -> Result<(), Outcome> {
+    match policy.admit(reader, partition) {
+        Verdict::Authentic(authentic)
+            if authentic
+                .signed_size()
+                .is_some_and(|signed| signed != canonical_size) =>
+        {
+            Err(Outcome::Proof(Refusal::BadSize))
+        }
+        Verdict::Authentic(_) => Ok(()),
+        Verdict::Refused(refusal) => Err(Outcome::Proof(refusal)),
+        Verdict::Io => Err(Outcome::Io),
+    }
+}
+
 pub fn plan<P: BootPolicy, R: SlotRead>(
     entries: [Raw; SECTOR_COUNT],
     slot_count: u8,
@@ -62,25 +83,11 @@ pub fn plan<P: BootPolicy, R: SlotRead>(
             }
             Structure::Bootable { canonical_size } => canonical_size,
         };
-        match policy.admit(reader, slots[usize::from(slot)]) {
-            // A profile that signs a length must sign exactly the image: bytes the loader would
-            // load past the signed length, or signed bytes that are no image, are both refused.
-            Verdict::Authentic(authentic)
-                if authentic
-                    .signed_size()
-                    .is_some_and(|signed| signed != canonical_size) =>
-            {
-                report(slot, Outcome::Proof(Refusal::BadSize));
-                false
-            }
-            Verdict::Authentic(_) => true,
-            Verdict::Refused(refusal) => {
-                report(slot, Outcome::Proof(refusal));
-                false
-            }
-            Verdict::Io => {
-                interrupted = true;
-                report(slot, Outcome::Io);
+        match admit(policy, reader, slots[usize::from(slot)], canonical_size) {
+            Ok(()) => true,
+            Err(outcome) => {
+                interrupted |= outcome == Outcome::Io;
+                report(slot, outcome);
                 false
             }
         }
