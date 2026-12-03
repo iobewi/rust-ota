@@ -113,6 +113,8 @@ def package(args):
     shutil.copyfile(target_dir / "bootloader/iobewi-esp-bootloader", boot_elf)
     elf_to_image(chip, flash_size, boot_elf, output / "bootloader.bin")
     check_boot_image(chip, output / "bootloader.bin", boot_elf, "verified" if args.verified else "unsigned")
+    if table.read_bytes().rstrip(b"\xff") not in (output / "bootloader.bin").read_bytes():
+        raise ValueError("packaged partition table is not embedded in the linked bootloader")
     sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     rows = [(0, "bootloader.bin"), (offset, "partitions.bin")]
     if args.markers:

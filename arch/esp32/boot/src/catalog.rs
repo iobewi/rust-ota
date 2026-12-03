@@ -165,6 +165,52 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_region_reports_an_absent_image() {
+        use iobewi_firmware_image::esp::{self, ImageError, MemoryMap, Read, Verify};
+
+        struct EmptyFlash(u32);
+        impl Read for EmptyFlash {
+            fn read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), ()> {
+                assert_eq!(offset, self.0);
+                out.fill(0xff);
+                Ok(())
+            }
+        }
+        let apps = [
+            app("nominal"),
+            App {
+                name: "empty",
+                partition: Partition {
+                    offset: 0x30000,
+                    size: 0x10000,
+                },
+            },
+        ];
+        let selected = select(&apps, 0, &record(b"empty")).unwrap().partition;
+        let map = MemoryMap {
+            chip_id: 9,
+            drom: 0..0,
+            irom: 0..0,
+            iram: 0..0,
+            dram: 0..0,
+            rtc: 0..0,
+            sram_alias_offset: 0,
+            boot_window: 0..0,
+            mmu_page: 0x10000,
+        };
+        assert!(matches!(
+            esp::validate(
+                &mut EmptyFlash(0x30000),
+                selected.offset,
+                selected.usable_size(),
+                &map,
+                Verify::Structure
+            ),
+            Err(ImageError::BadMagic(0xff))
+        ));
+    }
+
+    #[test]
     fn requires_distinct_apps_and_a_valid_bootdata_region() {
         fn entry(name: &[u8], kind: u8, offset: u32) -> [u8; 32] {
             let mut entry = [0; 32];

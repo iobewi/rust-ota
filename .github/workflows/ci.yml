@@ -113,7 +113,8 @@ jobs:
     needs: [host]
     if: always() && github.event_name != 'workflow_dispatch'
     steps:
+      - uses: actions/checkout@v4
       - name: Host tests succeeded
         env:
-          RESULT: ${{ needs.host.result }}
-        run: test "$RESULT" = success
+          HOST: ${{ needs.host.result }}
+        run: python3 .github/scripts/ci_gate.py

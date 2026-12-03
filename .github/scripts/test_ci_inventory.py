@@ -39,7 +39,7 @@ need(host, "-p iobewi-firmware-update", "runtime nor-flash")
 for offset in ("0x8000", "0x10000", "0x10001", "0x4000", "0x1c000"):
     need(host, f"PARTITION_TABLE_OFFSET={offset}", label=f"geometry {offset}")
 for tool in ("test_esp_console.py", "test_compile_mcu.py", "test_esp_geometry.py", "test_ci_gate.py", "test_elf_size.py",
-             "test_ci_inventory.py", "check_retired_terms.py"):
+             "test_ci_inventory.py", "test_boot_package.py", "check_retired_terms.py"):
     need(host, tool)
 print("Host inventory passed")
 
