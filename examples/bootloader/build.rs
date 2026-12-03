@@ -1,3 +1,6 @@
+#[path = "../../arch/esp32/boot/src/catalog_layout.rs"]
+mod catalog_layout;
+
 use std::{env, fs, path::PathBuf};
 
 fn main() {
@@ -20,6 +23,7 @@ fn main() {
     println!("cargo:rerun-if-changed={search}/{linker}");
 
     partition_catalog();
+    println!("cargo:rerun-if-changed=../../arch/esp32/boot/src/catalog_layout.rs");
     verified_boot_config();
 }
 
@@ -63,7 +67,7 @@ fn partition_catalog() {
         (1 << 20..=16 << 20).contains(&flash) && flash.is_power_of_two(),
         "flash capacity must be 1, 2, 4, 8 or 16 MiB for the current ROM adapter"
     );
-    let bootdata = iobewi_esp_boot::catalog::validate_layout(&table, flash, geometry::TABLE_OFFSET)
+    let bootdata = catalog_layout::validate_layout(&table, flash, geometry::TABLE_OFFSET)
         .expect("invalid resolved partition layout");
     let apps: Vec<_> = raw::entries(&table)
         .unwrap()

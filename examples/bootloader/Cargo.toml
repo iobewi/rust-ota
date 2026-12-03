@@ -62,4 +62,4 @@ iobewi-firmware-bootauth = { path = "../../common/bootauth", optional = true }
 
 [build-dependencies]
 iobewi-esp-partitions = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc", default-features = false }
-iobewi-esp-boot = { path = "../../arch/esp32/boot", default-features = false }
+iobewi-firmware-layout = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc" }
