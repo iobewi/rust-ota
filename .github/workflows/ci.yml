@@ -4,12 +4,6 @@ on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
-    inputs:
-      cache:
-        description: Use the Cargo caches (turn off to measure a cold run)
-        type: boolean
-        default: true
   schedule:
     - cron: '47 3 * * *'
 
@@ -28,7 +22,6 @@ env:
 
 jobs:
   host:
-    if: github.event_name != 'workflow_dispatch'
     name: Host (tests, Clippy, tools)
     runs-on: ubuntu-latest
     steps:
@@ -41,77 +34,16 @@ jobs:
           python-version: "3.12"
       - run: pip install pyyaml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event.inputs.cache != 'false'
         with:
           shared-key: host
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: python3 .github/scripts/ci_host.py
 
-  fabrication:
-    name: Fabrication / ${{ matrix.chip }} / ${{ matrix.layout }}${{ matrix.verified && ' / verified' || '' }}
-    if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - chip: esp32c3
-            layout: single
-            offset: '0x8000'
-          - chip: esp32s3
-            layout: single
-            offset: '0x8000'
-            args: --markers
-          - chip: esp32s3
-            layout: multi
-            offset: '0x8000'
-            args: --markers --nominal alpha
-          - chip: esp32s3
-            layout: multi
-            offset: '0x10000'
-            verified: true
-            args: --verified --test-pin --nominal alpha
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
-        if: matrix.chip == 'esp32c3'
-        with:
-          targets: riscv32imc-unknown-none-elf
-          components: rust-src
-      - uses: esp-rs/xtensa-toolchain@v1.7.0
-        if: matrix.chip == 'esp32s3'
-        with:
-          buildtargets: esp32s3
-          default: false
-          override: false
-          version: '1.98.1.0'
-          github-token: ${{ github.token }}
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: github.event.inputs.cache != 'false'
-        with:
-          shared-key: fabrication-${{ matrix.chip }}-${{ matrix.layout }}-${{ matrix.offset }}
-      - run: pip install esptool==5.5.0
-      - name: Link, check and package the candidate
-        env:
-          ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET: ${{ matrix.offset }}
-        run: >-
-          python3 .github/scripts/boot_package.py --chip ${{ matrix.chip }}
-          --csv examples/bootloader/partitions/${{ matrix.layout }}.csv
-          --output target/boot-package ${{ matrix.args }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: boot-${{ github.sha }}-${{ matrix.chip }}-${{ matrix.layout }}-${{ matrix.offset }}
-          path: target/boot-package/
-          if-no-files-found: error
-
   gate:
     name: CI
     runs-on: ubuntu-latest
     needs: [host]
-    if: always() && github.event_name != 'workflow_dispatch'
+    if: always()
     steps:
       - uses: actions/checkout@v4
       - name: Host tests succeeded

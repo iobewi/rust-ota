@@ -1,0 +1,81 @@
+name: Build bootloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Bootloader qualification configuration
+        type: choice
+        required: true
+        default: s3-multi
+        options:
+          - s3-single
+          - s3-multi
+          - s3-verified
+          - c3-single
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  bootloader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select bootloader configuration
+        id: config
+        shell: bash
+        env:
+          CONFIGURATION: ${{ inputs.configuration }}
+        run: |
+          set -euo pipefail
+          case "$CONFIGURATION" in
+            s3-single) chip=esp32s3; layout=single; offset=0x8000; args="--markers" ;;
+            s3-multi) chip=esp32s3; layout=multi; offset=0x8000; args="--markers --nominal alpha" ;;
+            s3-verified) chip=esp32s3; layout=multi; offset=0x10000; args="--verified --test-pin --nominal alpha" ;;
+            c3-single) chip=esp32c3; layout=single; offset=0x8000; args="" ;;
+            *) echo "Unsupported configuration" >&2; exit 1 ;;
+          esac
+          printf 'chip=%s\nlayout=%s\noffset=%s\nargs=%s\n' "$chip" "$layout" "$offset" "$args" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@nightly
+        if: steps.config.outputs.chip == 'esp32c3'
+        with:
+          targets: riscv32imc-unknown-none-elf
+          components: rust-src
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        if: steps.config.outputs.chip == 'esp32s3'
+        with:
+          buildtargets: esp32s3
+          default: false
+          override: false
+          version: '1.98.1.0'
+          github-token: ${{ github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: bootloader-${{ inputs.configuration }}
+      - run: python3 -m pip install esptool==5.5.0
+      - name: Link, check and package the candidate
+        shell: bash
+        env:
+          CHIP: ${{ steps.config.outputs.chip }}
+          LAYOUT: ${{ steps.config.outputs.layout }}
+          PACKAGE_ARGS: ${{ steps.config.outputs.args }}
+          ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET: ${{ steps.config.outputs.offset }}
+        run: |
+          set -euo pipefail
+          read -r -a args <<< "$PACKAGE_ARGS"
+          python3 .github/scripts/boot_package.py --chip "$CHIP" \
+            --csv "examples/bootloader/partitions/$LAYOUT.csv" \
+            --output target/boot-package "${args[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: boot-${{ github.sha }}-${{ inputs.configuration }}
+          path: target/boot-package/
+          if-no-files-found: error

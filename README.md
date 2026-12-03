@@ -50,8 +50,8 @@ dependency together (a single revision must be used, otherwise the same crate wo
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs the host tests, Clippy and tool checks automatically.
-Run it manually to fabricate and size-check the ESP32-S3 and ESP32-C3 bootloader
-packages. The [bootloader documentation](examples/bootloader/README.md) describes
+The separate **Build bootloader** workflow fabricates and size-checks the selected
+ESP32-S3 or ESP32-C3 configuration on demand. The [bootloader documentation](examples/bootloader/README.md) describes
 the CSV, `bootdata`, the artifacts and the hardware qualification procedure.
 `Cargo.lock` is not tracked.
 

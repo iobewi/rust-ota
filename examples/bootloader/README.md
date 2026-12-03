@@ -52,14 +52,14 @@ for multiple APP entries, `IOBEWI_BOOT_NOMINAL_APP`. Use the same table offset f
 packaging and firmware through `ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET`.
 
 The `verified-boot` feature also requires `IOBEWI_BOOT_PINNED_KEYS`,
-`IOBEWI_BOOT_PRODUCT` and `IOBEWI_BOOT_VARIANTS`. The manual CI verified job uses a
+`IOBEWI_BOOT_PRODUCT` and `IOBEWI_BOOT_VARIANTS`. The manual `s3-verified` build uses a
 public test pin and packages the bootloader for size and link checks. Application
 proofs for a signed development installation use the existing IAP1 tooling.
 
 ## Qualification
 
-The automatic CI runs the host tests. In Actions, run **CI** manually on the
-candidate branch to fabricate C3 and S3 packages. Compare the SHA in the workflow
+The automatic CI runs the host tests. In Actions, run **Build bootloader** on the
+candidate branch and choose the desired C3 or S3 configuration. Compare the SHA in the workflow
 and flash plan to the candidate before reusing a result. The workflow never accesses
 hardware. The test packages for S3 contain distinct unsigned marker applications.
 
