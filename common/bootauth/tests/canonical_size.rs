@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use iobewi_firmware_boot::{Boot, Entry, Raw, state};
-use iobewi_firmware_bootauth::select::{Outcome, Structure, plan};
+use iobewi_firmware_bootauth::select::{Outcome, Structure, admit, plan};
 use iobewi_firmware_bootauth::{Refusal, UnsignedBoot};
 
 fn two_valid() -> [Raw; 2] {
@@ -51,6 +51,22 @@ fn slot_of(boot: Boot) -> u8 {
         Boot::Slot { slot, .. } => slot,
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn a_direct_boot_uses_the_same_proof_and_canonical_length_checks() {
+    let mut flash = MemFlash::new();
+    let policy = verified();
+    assert_eq!(
+        admit(&policy, &mut flash, SLOTS[1], 6000),
+        Err(Outcome::Proof(Refusal::ProofAbsent))
+    );
+    good_slot(&mut flash, SLOTS[1], &image(6000, 1));
+    assert_eq!(admit(&policy, &mut flash, SLOTS[1], 6000), Ok(()));
+    assert_eq!(
+        admit(&policy, &mut flash, SLOTS[1], 6001),
+        Err(Outcome::Proof(Refusal::BadSize))
+    );
 }
 
 #[test]

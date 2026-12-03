@@ -1,24 +1,5 @@
-//! ESP second-stage bootloader for supported ESP targets.
-//!
-//!   ROM -> iobewi-esp-bootloader -> the slot IOBEWI OTA selects -> application
-//!
-//! Every *decision* -- which slot, what to write to `otadata`, whether an image
-//! is bootable -- is `iobewi-firmware-boot` (transactional boot metadata) with `iobewi-firmware-image` (ESP image validation), tested on the host against power cuts.
-//! This file only performs them on the real flash and hands over control.
-//!
-//! What it does today (boot chain step 5):
-//! * clears the ROM's "flash boot" watchdog protection (see below);
-//! * reads the partition table, then the two `otadata` entries;
-//! * asks `plan_boot` what to do. A blank `otadata` is a first boot: slot 0 is
-//!   validated, then `Valid(seq=1)` is written by the protocol below, and only
-//!   then does it boot. Anything unexpected halts -- it never guesses, and
-//!   `otadata` that is not blank but holds no accepted entry (torn, corrupt or
-//!   unknown format) is never re-seeded;
-//! * loads the chosen image (RAM segments copied, DROM/IROM mapped through the
-//!   flash MMU) and jumps.
-//!
-//! Structure-only image checks preserve the historical boot policy. Application
-//! startup must rearm the pending-image watchdog after HAL/runtime init.
+//! ESP second stage. Resolve bootdata against the compiled APP catalog, then
+//! validate, load and run the selected image.
 #![no_std]
 #![no_main]
 
@@ -27,14 +8,13 @@ compile_error!("select a supported ESP boot target feature");
 #[cfg(all(feature = "esp32c3", feature = "esp32s3"))]
 compile_error!("select exactly one ESP boot target feature");
 
-use iobewi_firmware_boot as boot_core;
-
-#[cfg(not(feature = "verified-boot"))]
-use boot_core::plan_boot;
-use boot_core::{Boot, Halt, Raw, Write};
-use iobewi_esp_boot::hw;
+use iobewi_esp_boot::{
+    catalog::{self, App, SelectionError},
+    hw,
+};
 use iobewi_esp_console::{Console as _, Primary};
 use iobewi_firmware_image::esp::{self as image, MemoryMap, Verify};
+use iobewi_firmware_layout::domain_a::Partition;
 /// What `log!` can print. Text and hex only, on purpose: `core::fmt` (Debug,
 /// padding, Unicode tables) costs ~10 KiB, and the whole bootloader has to
 /// fit in the 32 KiB in front of the partition table.
@@ -71,14 +51,13 @@ macro_rules! log {
     }};
 }
 
-// --- Flash layout (embewi-ab-v1, see partitions.csv) -----------------------
+// --- Flash layout from the resolved ESP-IDF table -------------------------
 
 /// Where the partition table lives: the build's flash geometry, the same value the application
 /// and the table generator use (`ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET`).
 const PARTITION_TABLE_OFFSET: u32 = iobewi_esp_boot::geometry::TABLE_OFFSET;
 const PARTITION_TABLE_LEN: usize = 0xC00;
-const SECTOR: u32 = 0x1000;
-const SLOT_COUNT: u8 = 2;
+include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
 fn memory_map() -> MemoryMap {
     iobewi_esp_boot::MEMORY_MAP
@@ -90,17 +69,10 @@ enum BootError {
     FlashRead(u32),
     /// Missing, ambiguous or physically invalid layout.
     InvalidLayout,
-    /// `plan_boot` says there is nothing safe to boot: 1 = first boot, slot 0 unbootable; 2 = no usable entry; 3 = `otadata` is neither blank nor holds an accepted entry.
-    Halt(u32),
-    /// Physical metadata transaction failed: driver, bounds, readback or commit.
-    OtadataWrite {
-        reason: u32,
-        at: u32,
-    },
-    /// The chosen image failed validation when re-read to be loaded.
-    Image,
+    Selection(SelectionError),
+    Image(u32),
     Mmu(i32),
-    /// Verified boot: flash reads kept failing while checking a slot. Nothing was written.
+    /// Verified boot: flash reads kept failing while checking the selected image.
     #[cfg(feature = "verified-boot")]
     Io,
 }
@@ -143,61 +115,19 @@ fn flash_reinit() {
     log!("boot: re-attaching flash, chip_size=", chip_size);
 }
 
-use iobewi_firmware_layout::domain_a::Layout;
-
-fn read_layout(flash_size: u32) -> Result<Layout, BootError> {
+fn check_partition_table(flash_size: u32) -> Result<(), BootError> {
+    if flash_size != FLASH_BYTES {
+        return Err(BootError::InvalidLayout);
+    }
     let mut table = [0u8; PARTITION_TABLE_LEN];
     if flash_read(PARTITION_TABLE_OFFSET, &mut table).is_err() {
         flash_reinit();
         flash_read(PARTITION_TABLE_OFFSET, &mut table)?;
     }
-    iobewi_esp_boot::layout::discover(&table, flash_size).map_err(|_| BootError::InvalidLayout)
-}
-
-impl boot_core::transaction::Flash for RomFlash {
-    type Error = hw::FlashError;
-    fn read(&mut self, at: u32, out: &mut [u8]) -> Result<(), Self::Error> {
-        // SAFETY: sole ROM boot phase; flash ranges/images are validated before load.
-        unsafe { hw::flash_read(at, out) }
+    if !catalog::matches_table(&table, TABLE) {
+        return Err(BootError::InvalidLayout);
     }
-    fn erase(&mut self, at: u32, len: u32) -> Result<(), Self::Error> {
-        // SAFETY: sole ROM boot phase; flash ranges/images are validated before load.
-        unsafe { hw::flash_unlock() }?;
-        for sector in at / SECTOR..(at + len) / SECTOR {
-            // SAFETY: sole ROM boot phase; flash ranges/images are validated before load.
-            unsafe { hw::flash_erase_sector(sector) }?;
-        }
-        Ok(())
-    }
-    fn program(&mut self, at: u32, bytes: &[u8]) -> Result<(), Self::Error> {
-        // SAFETY: sole ROM boot phase; flash ranges/images are validated before load.
-        unsafe { hw::flash_program(at, bytes) }
-    }
-}
-fn metadata(layout: &Layout) -> boot_core::transaction::Region {
-    boot_core::transaction::Region {
-        offset: layout.otadata.offset,
-        size: layout.otadata.size,
-    }
-}
-fn read_otadata(layout: &Layout) -> Result<[Raw; 2], BootError> {
-    boot_core::transaction::read_entries(&mut RomFlash, metadata(layout))
-        .map_err(|_| BootError::FlashRead(layout.otadata.offset))
-}
-fn execute(write: Write, layout: &Layout) -> Result<(), BootError> {
-    boot_core::transaction::execute(&mut RomFlash, metadata(layout), write).map_err(|e| {
-        use boot_core::transaction::Error;
-        let reason = match e {
-            Error::Flash(_) => 1,
-            Error::BadPartition | Error::BadSector => 2,
-            Error::ReadbackMismatch => 3,
-            Error::CommitMismatch => 4,
-        };
-        BootError::OtadataWrite {
-            reason,
-            at: layout.otadata.offset + u32::from(write.sector) * SECTOR,
-        }
-    })
+    Ok(())
 }
 
 #[cfg(feature = "verified-boot")]
@@ -220,21 +150,11 @@ impl iobewi_firmware_bootauth::SlotRead for ProofReader {
     }
 }
 
-/// Attempts at checking the slots before a persistent flash read error stops the boot.
 #[cfg(feature = "verified-boot")]
-const VERIFY_ATTEMPTS: u8 = 3;
-
-/// `plan_boot` with the verified profile: every slot must carry a valid proof. A flash read
-/// error never becomes an `Invalid` entry; after a few attempts the boot stops, writing nothing.
-#[cfg(feature = "verified-boot")]
-fn verified_plan(
-    layout: &Layout,
-    entries: [Raw; 2],
-    map: &MemoryMap,
-) -> Result<boot_core::Plan, BootError> {
+fn verify(part: Partition, map: &MemoryMap) -> Result<(), BootError> {
     use iobewi_esp_boot::rom_verify::{RomRsaPss3072, Sha256Backend};
     use iobewi_firmware_auth::{ImageFormat, Mcu, Product, Target};
-    use iobewi_firmware_bootauth::select::{self, Outcome, Structure};
+    use iobewi_firmware_bootauth::select::{self, Outcome};
     use iobewi_firmware_bootauth::{BootPolicy, VerifiedBoot};
 
     #[cfg(feature = "esp32c3")]
@@ -252,138 +172,62 @@ fn verified_plan(
         VerifiedBoot::<RomRsaPss3072, Sha256Backend>::new(target, &verified::PINS, RomRsaPss3072)
             .map_err(|_| BootError::InvalidLayout)?;
     log!(VerifiedBoot::<RomRsaPss3072, Sha256Backend>::LABEL);
-    let micros = || {
-        esp_hal::time::Instant::now()
-            .duration_since_epoch()
-            .as_micros()
-    };
-    let started = micros();
-
-    for _ in 0..VERIFY_ATTEMPTS {
-        let mut structure = |slot: u8| {
-            let part = layout.images[usize::from(slot)];
-            match image::validate(
-                &mut RomFlash,
-                part.offset,
-                part.usable_size(),
-                map,
-                Verify::Structure,
-            ) {
-                // The canonical length comes from the image itself (header, segments, padding,
-                // checksum, optional digest), never from the manifest; it must be exactly what
-                // the proof signs.
-                Ok(image) => match image.canonical_size(part.offset) {
-                    Some(canonical_size) => Structure::Bootable { canonical_size },
-                    None => Structure::Refused(image_error_code(&image::ImageError::Truncated)),
-                },
-                Err(image::ImageError::Read) => Structure::Io,
-                Err(e) => Structure::Refused(image_error_code(&e)),
-            }
-        };
-        // One terse line per refused slot; proof reasons are numbered from 100.
-        let mut report = |slot: u8, outcome: Outcome| {
-            let reason = match outcome {
-                Outcome::Structure(code) => code,
-                Outcome::Proof(refusal) => 100 + refusal.code(),
-                Outcome::Io => 0,
-            };
-            log!("boot: slot ", u32::from(slot), " refused, reason ", reason);
-        };
-        match select::plan(
-            entries,
-            SLOT_COUNT,
-            &policy,
-            &mut ProofReader,
-            layout.images,
-            &mut structure,
-            &mut report,
+    for _ in 0..3 {
+        match image::validate(
+            &mut RomFlash,
+            part.offset,
+            part.usable_size(),
+            map,
+            Verify::Structure,
         ) {
-            Ok(plan) => {
-                // What verification costs at every boot: flash reads, SHA-256 and RSA-PSS.
-                log!(
-                    "boot: slots checked, microseconds ",
-                    (micros() - started) as u32
-                );
-                return Ok(plan);
+            Ok(image) => {
+                let size =
+                    image
+                        .canonical_size(part.offset)
+                        .ok_or(BootError::Image(image_error_code(
+                            &image::ImageError::Truncated,
+                        )))?;
+                match select::admit(&policy, &mut ProofReader, part, size) {
+                    Ok(()) => return Ok(()),
+                    Err(Outcome::Proof(refusal)) => {
+                        return Err(BootError::Image(100 + refusal.code()));
+                    }
+                    Err(Outcome::Structure(code)) => return Err(BootError::Image(code)),
+                    Err(Outcome::Io) => (),
+                }
             }
-            Err(select::Interrupted) => flash_reinit(),
+            Err(image::ImageError::Read) => (),
+            Err(error) => return Err(BootError::Image(image_error_code(&error))),
         }
+        flash_reinit();
     }
     Err(BootError::Io)
 }
 
 fn boot() -> Result<core::convert::Infallible, BootError> {
-    let flash_size = set_flash_size()?;
-    let layout = read_layout(flash_size)?;
-    let map = memory_map();
-    log!(
-        "boot: table at ",
-        PARTITION_TABLE_OFFSET,
-        " otadata at ",
-        layout.otadata.offset,
-        " ota_0 ",
-        layout.images[0].offset,
-        " ota_1 ",
-        layout.images[1].offset
-    );
-    let entries = read_otadata(&layout)?;
-
+    check_partition_table(set_flash_size()?)?;
+    let mut record = [0; catalog::BOOTDATA_LEN];
+    flash_read(BOOTDATA_OFFSET, &mut record)?;
+    let app = catalog::select(APPS, NOMINAL, &record).map_err(BootError::Selection)?;
+    log!("boot: APP ", app.name, " at ", app.partition.offset);
     #[cfg(not(feature = "verified-boot"))]
-    let plan = {
-        log!("boot authentication: UNSIGNED");
-        let mut image_ok = |slot: u8| {
-            let part = layout.images[usize::from(slot)];
-            // The last sector of the slot is its proof sector: never part of the image.
-            let (offset, size) = (part.offset, part.usable_size());
-            match image::validate(&mut RomFlash, offset, size, &map, Verify::Structure) {
-                Ok(_) => true,
-                Err(e) => {
-                    log!(
-                        "boot: slot ",
-                        u32::from(slot),
-                        " image refused, reason ",
-                        image_error_code(&e)
-                    );
-                    false
-                }
-            }
-        };
-        plan_boot(entries, SLOT_COUNT, &mut image_ok)
-    };
+    log!("boot authentication: UNSIGNED");
+    let map = memory_map();
     #[cfg(feature = "verified-boot")]
-    let plan = verified_plan(&layout, entries, &map)?;
-
-    let (slot, seq) = match plan.boot {
-        Boot::Slot { slot, seq, .. } => (slot, seq),
-        Boot::Halt(Halt::NoImage) => return Err(BootError::Halt(1)),
-        Boot::Halt(Halt::NoUsableEntry) => return Err(BootError::Halt(2)),
-        Boot::Halt(Halt::UnknownMetadata) => return Err(BootError::Halt(3)),
-    };
-    log!("boot: plan slot=", u32::from(slot), " seq=", seq);
-
-    for write in plan.writes() {
-        log!(
-            "boot: otadata write sector=",
-            u32::from(write.sector),
-            " seq=",
-            write.entry.seq,
-            " state=",
-            write.entry.state
-        );
-        execute(write, &layout)?;
-    }
-
-    load(&layout, slot)
+    verify(app.partition, &map)?;
+    load(app.partition, &map)
 }
 
-/// Loads slot `slot`'s image and jumps to it.
-fn load(layout: &Layout, slot: u8) -> Result<core::convert::Infallible, BootError> {
-    let map = memory_map();
-    let part = layout.images[usize::from(slot)];
-    // The last sector of the slot is its proof sector: never part of the image.
-    let (offset, size) = (part.offset, part.usable_size());
-    let image = image::validate(&mut RomFlash, offset, size, &map, Verify::Structure)
-        .map_err(|_| BootError::Image)?;
+/// Loads the selected image and jumps to its entry point.
+fn load(part: Partition, map: &MemoryMap) -> Result<core::convert::Infallible, BootError> {
+    let image = image::validate(
+        &mut RomFlash,
+        part.offset,
+        part.usable_size(),
+        map,
+        Verify::Structure,
+    )
+    .map_err(|error| BootError::Image(image_error_code(&error)))?;
     log!(
         "boot: image ok, segments=",
         image.count as u32,
@@ -393,7 +237,7 @@ fn load(layout: &Layout, slot: u8) -> Result<core::convert::Infallible, BootErro
 
     // Copy the RAM segments (validated: inside the map, clear of this bootloader).
     for seg in image.segments().iter().filter(|s| s.len > 0) {
-        let Some(target) = seg.ram_target(&map) else {
+        let Some(target) = seg.ram_target(map) else {
             continue;
         };
         let dst = target as *mut u8;
@@ -478,11 +322,13 @@ fn report(e: &BootError) {
     match e {
         BootError::FlashRead(at) => log!("boot: FAILED flash read at ", *at),
         BootError::InvalidLayout => log!("boot: FAILED invalid partition layout"),
-        BootError::Halt(why) => log!("boot: HALT, nothing safe to boot, reason ", *why),
-        BootError::OtadataWrite { reason, at } => {
-            log!("boot: FAILED otadata write reason ", *reason, " at ", *at)
+        BootError::Selection(SelectionError::InvalidRecord) => {
+            log!("boot: FAILED invalid bootdata")
         }
-        BootError::Image => log!("boot: FAILED image no longer validates"),
+        BootError::Selection(SelectionError::UnknownApp) => {
+            log!("boot: FAILED bootdata name is not an APP")
+        }
+        BootError::Image(why) => log!("boot: FAILED image admission, reason ", *why),
         BootError::Mmu(rc) => log!("boot: FAILED MMU rc ", *rc as u32),
         #[cfg(feature = "verified-boot")]
         BootError::Io => log!("boot: HALT, flash read errors while verifying, nothing written"),

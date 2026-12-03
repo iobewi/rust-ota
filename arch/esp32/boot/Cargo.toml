@@ -17,6 +17,7 @@ rom-verify = ["dep:iobewi-firmware-auth", "dep:iobewi-firmware-bootauth"]
 sha-hal = ["rom-verify", "dep:esp-hal", "esp-hal/unstable", "dep:nb"]
 sha-soft = ["rom-verify", "iobewi-firmware-bootauth/soft-sha256"]
 [dependencies]
+iobewi-firmware-boot = { path = "../../../common/boot" }
 iobewi-firmware-image = { path = "../../../common/image", default-features = false }
 iobewi-esp-partitions = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc", default-features = false }
 iobewi-firmware-layout = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc" }
@@ -26,7 +27,6 @@ esp-hal = { version = "~1.2", default-features = false, optional = true }
 nb = { version = "1", optional = true }
 
 [dev-dependencies]
-iobewi-firmware-boot = { path = "../../../common/boot" }
 # The reference digests of tests/rom_sha.rs.
 sha2 = "0.10"
 

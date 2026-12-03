@@ -1,97 +1,82 @@
-# ESP second-stage bootloader composition
+# IOBEWI ESP32 second stage
 
-ROM -> this bootloader -> selected system A image. ota_0/ota_1 are its physical
-ESP slots; supervised B/C domains do not use this boot selection.
+The bootloader selects an application, validates its ESP image, copies RAM segments,
+maps flash segments, and jumps to its entry point. The resolved ESP-IDF `partitions.csv`
+is authoritative. Every APP entry is included in the catalog regardless of subtype.
+DATA entries stay outside it. Use the same `partitions.bin` to compile and flash the
+bootloader. Boot stops on a mismatch, including changes to flags or the table MD5 record.
 
-This ports the audited iobewi_old second stage, reusing current common boot
-selection, image validation and metadata transactions. ROM primitives, memory
-maps and unchanged historical linkers live in arch/esp32/boot. Boot
-and application share the actual erase/body/readback/commit-last/readback
-executor; the application additionally protects its sole confirmed fallback.
-Boot must remain able to invalidate that record when the image cannot boot.
+The CSV may explicitly include the ESP-IDF `bootloader,primary` and
+`partition_table,primary` rows. The primary bootloader occupies the region
+starting at `0x0`; the primary table occupies its configured 4 KiB sector.
+The bootloader compares these rows as part of the compiled table. Keep the
+primary rows implicit for applications using the pinned legacy ConfigSpace
+reader, which reserves those addresses independently.
 
-The executable clears flashboot watchdog bits, initializes esp-hal, validates
-the full table, plans boot, writes the transitions, copies validated RAM
-segments, maps DROM/IROM and jumps. Failure halts. The `otadata` record format is version 2 (magic `BOOT`);
-OTM1/2 bytes are unchanged. `otadata` that is neither blank nor a valid record
-halts (reason 3) instead of being re-seeded: see
-`docs/boot-metadata-reprovisioning.md`. Standard ESP-IDF boot does not
-implement this contract.
+## Persistent selection
 
-## Building
+Every CSV needs a DATA partition named `bootdata` (at least one 4 KiB sector). Give
+it any DATA subtype appropriate for the layout. Reserve it at first installation
+so changing the destination later only needs a write to this partition. The second
+stage never writes it. The first 24 bytes form the selector, with the following layout:
 
-Use cargo +nightly build for C3 (riscv32imc-unknown-none-elf) or cargo +esp build
-for S3 (xtensa-esp32s3-none-elf), with -Z build-std=core,alloc,
---profile bootloader, -p iobewi-esp-bootloader, --bins and --features esp32c3 or
-esp32s3. S3 linking requires Xtensa GCC on PATH.
+| Offset | Bytes | Contents |
+|---|---:|---|
+| `0x00` | 4 | ASCII `IBD1` |
+| `0x04` | 16 | Exact ESP-IDF partition label, with trailing zero padding for a shorter name |
+| `0x14` | 4 | Little-endian CRC-32 (zlib, initial value zero) of the preceding 20 bytes |
 
-esptool 5.5.0 elf2image packages the ELF (ESP32-S3: `--flash-mode dio`, the default QIO
-image is not loadable by the ROM and the CI rejects it). Boot image is flashed at **0**, table
-at the configured offset (**0x8000** by default, **0x10000** for the wide ESP32-S3 geometry, see
-`docs/flash-geometry.md`); do not use an ESP32 classic 0x1000 offset. The offset is
-`ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET`, the same variable the application build
-reads: set it for every binary of a flash. The declarative CI esp32-bootloader profile links,
-packages, inspects the ESP checksum/footer and checks the image against the limits of the
-geometry (`.github/scripts/esp_geometry.py`: the image must end before the table, carry the
-stamp of that geometry and fit its RAM windows). Historical S3 ROM/cache/stack
-link assertions remain. A 16MB packaging header tests encoding, not physical
-16MB qualification; downstream flashing needs the actual capacity/layout.
+An erased record (24 bytes of `0xff`) selects the only APP or the explicit nominal
+APP for a multi-APP build. Malformed records, unrecognized names and refused images
+halt with a diagnostic. The rest of the sector is reserved. The CRC detects damaged
+selection records. Image trust remains the job of the existing verified profile.
 
-## Remaining gates
+The ESP image structure rules and IAP1 proof format are unchanged. The final
+sector of each APP remains reserved for its proof. The verified build uses the
+existing pinned-key configuration and refuses an APP without an accepted IAP1 proof.
+ConfigSpace remains an application concern. The historical BOOT v2 transaction
+code and codecs remain available to their existing callers.
 
-Verify::Structure preserves historical application image checks; checksum,
-SHA and authenticity verification are not provided by this setting. The
-bootloader image's own ESP checksum/footer is a separate packaging check.
-Full verification exceeded 32 KiB in the audit and needs a separate decision.
+## Fabricate a bootloader
 
-Application startup must arm its probation watchdog after HAL/TIMG0/runtime
-init, then self-check and confirm/reject. A hang before arming remains a
-qualification boundary. No rescue image or configuration reset is added.
-No hardware is attached: first/confirmed boot, unconfirmed reboot, image
-corruption, power cuts, stack use and MMU/cache handover remain device gates.
-This composition does not complete product OTA endpoints or supervised
-runtime/backend wiring.
-
-## Console
-
-Diagnostics go through `iobewi-esp-console`'s primary console (UART0 by default, `IOBEWI_CONSOLE_PRIMARY`, features `console-*`), shared with the application and stamped in the image; the second stage links no logger. See `docs/console.md`.
-
-## Panic and backtrace
-
-What the second stage does on a panic today: `boot: PANIC` on the primary console (direct, stateless, no
-logger and no lock), then a spin loop. It prints neither the message nor the location (the file name of every
-panic site costs about 2.5 KiB of the image) and no backtrace. The ROM flash-boot watchdogs are cleared at
-entry, so a panic, like any `HALT`, leaves the board silent and halted: it does not reset. The panic line has
-been observed after `esp_hal::init`; a panic before it is not measured.
-
-A stack trace is a separate work item (`esp-backtrace` is not part of this image). Conditions to meet first:
-
-* **Code budget.** The linked verified profile leaves about 5.7 KiB of the 36 KiB code window (10.4 KiB for the
-  unsigned one, see `docs/flash-geometry.md`); a trace must fit there, or the window must grow
-  and be qualified on hardware.
-* **Panic path.** No allocation, no lock, no ring: the connector's direct path only, as now.
-* **Symbolisation offline.** Printed addresses mean something only against the ELF of the flashed image. The builds are
-  reproducible: keep the ELF with the SHA-256 of its binary.
-* **Unwinding.** What the walker needs from the stack and registers differs between Xtensa (ESP32-S3) and RISC-V
-  (ESP32-C3); neither is established here.
-* **Early panics.** Before `esp_hal::init` nothing can be assumed to print.
-
-## Diagnostic build (`diag-panic`)
-
-Off by default and never part of the nominal image (without the feature the image is byte for byte the
-same). Built to find out why the verified second stage printed `boot: PANIC` on the first hardware try
-(`docs/verified-boot-p3-diagnosis.md`):
-
-* after `boot: PANIC`, `boot: at <file> line <hex> col <hex>`;
-* on Xtensa, the runtime's user exception handler is replaced and prints
-  `boot: EXCEPTION cause=… pc=… ps=… a0=… sp=… vaddr=…` (decoded without `core::fmt`), then stops. A double
-  exception is routed to it by the runtime (a dedicated `__double_exception` replacement is dead code).
-
-The default handlers of the runtime panic too, so a plain `boot: PANIC` does not tell a Rust panic from a CPU
-exception or an unhandled interrupt. The cost is about 3.3 to 3.6 KiB of image (mostly the file names of the
-dependencies) and 0.6 to 0.7 KiB of code, which fits the 36 KiB code window of the verified profile. Not for a
-release image: it is meant to be flashed once, on the bench, and read on UART0.
+For an S3 developer build with the `esp` Rust toolchain and `esptool==5.5.0`:
 
 ```sh
-python3 .github/scripts/verified_boot.py --chip esp32s3 --diag   # build and check the limits
+python3 .github/scripts/boot_package.py --chip esp32s3 \
+  --csv examples/bootloader/partitions/multi.csv --nominal alpha \
+  --output target/boot-package --markers
 ```
+
+The packaging tool runs the ESP-IDF v6.0 partition generator and validates the
+second-stage size and linker memory after building. `--flash-size` declares the
+capacity encoded in the second-stage image header (1, 2, 4, 8 or 16 MiB with
+the current ROM adapter). Confirm the physical flash
+capacity independently before using a flash plan. The optional `--partition-tool`
+points at a local ESP-IDF generator. The packaging tool otherwise fetches the pinned
+script and checks its SHA-256. A direct Cargo build requires the absolute resolved
+table path in `IOBEWI_BOOT_PARTITION_TABLE`, decimal `IOBEWI_BOOT_FLASH_BYTES` and,
+for multiple APP entries, `IOBEWI_BOOT_NOMINAL_APP`. Use the same table offset for
+packaging and firmware through `ESP_BOOTLOADER_ESP_IDF_CONFIG_PARTITION_TABLE_OFFSET`.
+
+The `verified-boot` feature also requires `IOBEWI_BOOT_PINNED_KEYS`,
+`IOBEWI_BOOT_PRODUCT` and `IOBEWI_BOOT_VARIANTS`. The manual `s3-verified` build uses a
+public test pin and packages the bootloader for size and link checks. Application
+proofs for a signed development installation use the existing IAP1 tooling.
+
+## Qualification
+
+The automatic CI runs the host tests. In Actions, run **Build bootloader** on the
+candidate branch and choose the desired C3 or S3 configuration. Compare the SHA in the workflow
+and flash plan to the candidate before reusing a result. The workflow never accesses
+hardware. The test packages for S3 contain distinct unsigned marker applications.
+
+With operator authorization on a development board, follow `flash-plan.txt` for
+an initial installation. Check the `boot marker:` line for the nominal partition.
+On the multi-APP layout, use the appropriate `select-app-*.txt` plan to write
+only `bootdata`, reboot, and verify the corresponding marker. Use the blank
+`bootdata` file at the same address to verify a return to the nominal APP. Record
+the board, physical flash capacity, candidate SHA, package and serial traces.
+
+The earlier OTA scenario packaging documented under `examples/ota-system` and
+`examples/ota-supervised` describes the historical `otadata` bootloader. Use the
+revision matching those scenarios when reproducing their historical hardware runs.

@@ -4,7 +4,7 @@ name = "iobewi-esp-bootloader"
 rust-version = "1.95"
 version = "0.1.0"
 license = "MIT"
-description = "ESP second-stage bootloader executor using IOBEWI OTA lifecycle semantics"
+description = "ESP second-stage bootloader using a compiled partition catalog"
 
 [[bin]]
 name = "iobewi-esp-bootloader"
@@ -54,9 +54,12 @@ diag-panic = []
 esp-hal = { version = "~1.2", default-features = false }
 iobewi-esp-console = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc", default-features = false }
 iobewi-esp-boot = { path = "../../arch/esp32/boot", default-features = false }
-iobewi-firmware-boot = { path = "../../common/boot" }
 iobewi-firmware-image = { path = "../../common/image", default-features = false }
 
 iobewi-firmware-layout = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc" }
 iobewi-firmware-auth = { path = "../../common/auth", optional = true }
 iobewi-firmware-bootauth = { path = "../../common/bootauth", optional = true }
+
+[build-dependencies]
+iobewi-esp-partitions = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc", default-features = false }
+iobewi-firmware-layout = { git = "https://github.com/iobewi/rust-mcu-libs", rev = "79ce788a6bda7b1e31211aedce8e05b97ebd37cc" }

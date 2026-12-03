@@ -21,8 +21,11 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+import shutil
 
+import boot_package
 import compile_mcu
+import esp_geometry
 from ci_lib import Runner
 
 SCRIPTS = ".github/scripts"
@@ -37,6 +40,17 @@ def py(script, *args):
     return [sys.executable, f"{SCRIPTS}/{script}", *args]
 
 
+def reference_catalog(directory, offset, list_only):
+    table = directory / "partitions.bin"
+    if not list_only:
+        directory.mkdir(parents=True, exist_ok=True)
+        boot_package.resolve(
+            boot_package.generator(), boot_package.ROOT / "examples/bootloader/partitions/single.csv",
+            table, directory / "partitions-resolved.csv", offset, "16MB",
+        )
+    return {**boot_package.catalog_env(table, "16MB"), OFFSET: hex(offset)}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--chip", required=True, choices=sorted(compile_mcu.CHIPS))
@@ -45,15 +59,26 @@ def main():
     chip = args.chip
     toolchain, target = compile_mcu.CHIPS[chip]
     r = Runner(args.list)
-    tmp = Path(tempfile.mkdtemp(prefix="ci-mcu-"))
+    with tempfile.TemporaryDirectory(prefix="ci-mcu-") as directory:
+        return check_mcu(chip, toolchain, target, r, Path(directory))
+
+
+def check_mcu(chip, toolchain, target, r, tmp):
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    release = Path("target") / target / "release" / "firmware-ota-system-esp32"
-    boot = Path("target") / target / "bootloader" / "iobewi-esp-bootloader"
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", "target")) / target
+    release = target_dir / "release" / "firmware-ota-system-esp32"
+    boot = target_dir / "bootloader" / "iobewi-esp-bootloader"
     cargo = ["cargo", f"+{toolchain}", "build", "-Z", "build-std=core,alloc", "--target", target]
     os.environ["CI_ESPTOOL_READY"] = "1"          # compile_mcu installs esptool only when it is not already there
 
     with r.group("esptool"):
         r.run([sys.executable, "-m", "pip", "install", "esptool==5.5.0"])
+
+    # All historical MCU checks start from the historical geometry, then the S3
+    # wide runs replace both the offset and its resolved catalog together.
+    nominal = reference_catalog(tmp / "historical", esp_geometry.HISTORICAL, r.list_only)
+    os.environ.update(nominal)
+    os.environ.pop("IOBEWI_BOOT_NOMINAL_APP", None)
 
     if chip == "esp32c3":
         with r.group("Portable authentication builds for the bare-metal target (stable toolchain)"):
@@ -69,7 +94,8 @@ def main():
                 r.run(["cargo", f"+{toolchain}", "build" if item["kind"] != "check" else "check", "-Z", "build-std=core,alloc", "--target", target,
                        "-p", item["package"], "--features", ",".join(f for f in (chip, item["features"]) if f),
                        "--lib" if item["kind"] == "check" else "--bins",
-                       *(["--profile", "bootloader"] if item["kind"] == "bootloader" else ["--release"] if item["kind"] == "link" else [])])
+                       *(["--profile", "bootloader"] if item["kind"] == "bootloader" else ["--release"] if item["kind"] == "link" else [])],
+                      env=nominal if item["kind"] == "bootloader" else None)
         else:
             try:
                 compile_mcu.compile_selected(compile_mcu.plan_for(chip), chip)
@@ -78,14 +104,13 @@ def main():
                 print(f"error: {error}", flush=True)
 
     with r.group(f"Console transport matrix ({chip})"):
-        r.run(py("console_matrix.py", "--chip", chip))
+        r.run(py("console_matrix.py", "--chip", chip), env=nominal)
     with r.group(f"Bootloader and application share the primary console ({chip})"):
         r.run(py("esp_console.py", "check", boot, release))
 
     footprint = {"tee": summary} if summary else {}
     with r.group("Signed OTA profile (ECDSA P-256), build and flash cost"):
-        if not r.list_only:
-            import shutil
+        if not r.list_only and release.exists():
             shutil.copy(release, tmp / "unsigned.elf")
         r.run([*cargo, "-p", "example-firmware-ota-system", "--features", f"{chip},signed", "--bins", "--release"],
               env={"IOBEWI_OTA_SIGNING_PUBKEY": ECDSA_PUBKEY})
@@ -113,7 +138,7 @@ def main():
             r.run(py("verified_boot.py", "--chip", chip, "--sha", "hal"))
             r.run(py("verified_boot.py", "--chip", chip, "--sha", "soft"))
     else:
-        wide = {OFFSET: "0x10000"}
+        wide = reference_catalog(tmp / "wide", 0x10000, r.list_only)
         with r.group("Verified boot second stage, historical geometry (report only)"):
             # With the historical table at 0x8000 the S3 verified second stage does not fit (docs/verified-boot.md):
             # reported only. The wide geometry below is the gate.
