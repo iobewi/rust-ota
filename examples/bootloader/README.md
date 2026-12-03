@@ -42,7 +42,8 @@ python3 .github/scripts/boot_package.py --chip esp32s3 \
 
 The packaging tool runs the ESP-IDF v6.0 partition generator and validates the
 second-stage size and linker memory after building. `--flash-size` declares the
-capacity encoded in the second-stage image header. Confirm the physical flash
+capacity encoded in the second-stage image header (1, 2, 4, 8 or 16 MiB with
+the current ROM adapter). Confirm the physical flash
 capacity independently before using a flash plan. The optional `--partition-tool`
 points at a local ESP-IDF generator. The packaging tool otherwise fetches the pinned
 script and checks its SHA-256. A direct Cargo build requires the absolute resolved

@@ -146,7 +146,7 @@ def main():
     parser.add_argument("--chip", required=True, choices=CHIPS)
     parser.add_argument("--csv", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--flash-size", default="4MB", choices=[f"{1 << i}MB" for i in range(8)])
+    parser.add_argument("--flash-size", default="4MB", choices=[f"{1 << i}MB" for i in range(5)])
     parser.add_argument("--partition-tool", type=Path)
     parser.add_argument("--nominal")
     parser.add_argument("--verified", action="store_true")

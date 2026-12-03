@@ -60,8 +60,8 @@ fn partition_catalog() {
         .parse()
         .expect("invalid flash capacity");
     assert!(
-        (1 << 20..=128 << 20).contains(&flash) && flash.is_power_of_two(),
-        "invalid ESP32 flash capacity"
+        (1 << 20..=16 << 20).contains(&flash) && flash.is_power_of_two(),
+        "flash capacity must be 1, 2, 4, 8 or 16 MiB for the current ROM adapter"
     );
     let bootdata =
         iobewi_esp_boot::catalog::validate_layout(&table, flash, geometry::FIRST_PARTITION_MIN)
